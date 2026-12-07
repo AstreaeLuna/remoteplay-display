@@ -83,6 +83,7 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | `fallback_mode` | `1920x1080@120` | used when no recent client hint is available |
 | `auto` | `true` | switch automatically on session start/end |
 | `inhibit_idle` | `true` | hold an idle/sleep inhibitor during a session |
+| `hdr` | `auto` | drive the dummy in HDR: `auto` follows the Moonlight client's HDR toggle, or `true`/`false` |
 | `scratch_desktop` | `true` | stream on a throwaway virtual desktop so the desktop's own windows, which KWin migrates onto the dummy, stay out of the session |
 | `scratch_desktop_name` | `Streaming` | name given to that virtual desktop |
 | `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where to read the client capture hint |
@@ -145,11 +146,15 @@ Two plugs measured so far, both on DP-3 of an RTX PRO 6000: the first topped out
 Sunshine sessions never create Steam's null sink, so the daemon cannot see them. Sunshine announces them instead — add this to `~/.config/sunshine/sunshine.conf`:
 
 ```
-global_prep_cmd = [{"do":"/home/you/.local/bin/remoteplay-display on --owner sunshine","undo":"/home/you/.local/bin/remoteplay-display off --owner sunshine"}]
+global_prep_cmd = [{"do":"/home/you/.local/bin/remoteplay-display on --owner sunshine --best-effort","undo":"/home/you/.local/bin/remoteplay-display off --owner sunshine"}]
 output_name = 0
 ```
 
 `do` runs before capture starts and `undo` after it stops, and Sunshine exports `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT` and `SUNSHINE_CLIENT_FPS` to both — which is exactly the hint the mode scorer wants, so Moonlight clients get per-client modes with no extra configuration.
+
+Every switch is verified before the session starts: the dummy has to report the chosen mode as the only enabled output within a few seconds, or the next-best mode is tried, up to three layouts. A client that asks for HDR (`SUNSHINE_CLIENT_HDR`) gets the HDR variant of each mode first. If none lights, the saved layout comes straight back and `--best-effort` lets the session stream the desktop as it is, instead of leaving every monitor frozen on a layout KWin rejected.
+
+The daemon also watches Sunshine's own null sink (`sink-sunshine-*`), which lives exactly as long as a session. Sunshine runs undo commands one after another and waits on each, so an app undo that never exits would otherwise strand the desktop on the dummy; once that sink has come and gone, the daemon restores the layout itself. Keep app undo commands non-blocking all the same, for example `sh -c "pgrep -x steam >/dev/null && setsid -f steam steam://close/bigpicture; exit 0"` rather than a bare `steam steam://close/bigpicture`, which starts a Steam that never returns when Steam is not already running.
 
 `output_name = 0` matters: with KMS capture Sunshine addresses displays by index among the *enabled* outputs, and once `do` has run the dummy is the only one left. `doctor` warns if it is set to anything else.
 

@@ -20,6 +20,9 @@ from pathlib import Path
 
 APP = "remoteplay-display"
 STREAM_SINK = "steam-streaming-playback"
+SUNSHINE_SINK_PREFIX = "sink-sunshine"
+MAX_SWITCH_ATTEMPTS = 3
+ATTEMPT_SETTLE_SECONDS = 4.0
 EVENT_DEBOUNCE = 0.4
 RECONCILE_INTERVAL = 5.0
 MAX_SELECT_WAIT = 2.0
@@ -41,7 +44,7 @@ DEFAULTS = {
     "steam_log": "~/.steam/steam/logs/streaming_log.txt",
     "capture_hint_max_age": "120",
     "auto": "true",
-    "hdr": "false",
+    "hdr": "auto",
     "inhibit_idle": "true",
     "scratch_desktop": "true",
     "scratch_desktop_name": "Streaming",
@@ -254,14 +257,24 @@ class StateLock:
         return False
 
 
-def sink_present() -> bool:
+def sink_names() -> list[str]:
     try:
         result = subprocess.run(
             ["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and STREAM_SINK in result.stdout
+        return []
+    if result.returncode != 0:
+        return []
+    return [f[1] for f in (line.split("\t") for line in result.stdout.splitlines()) if len(f) > 1]
+
+
+def sink_present(names: list[str] | None = None) -> bool:
+    return STREAM_SINK in (sink_names() if names is None else names)
+
+
+def sunshine_sink_present(names: list[str]) -> bool:
+    return any(name.startswith(SUNSHINE_SINK_PREFIX) for name in names)
 
 
 CAPTURE_RE = re.compile(
@@ -337,43 +350,59 @@ def cadence_error(refresh: float, client_fps: float) -> float:
     return abs(ratio - round(ratio))
 
 
-def choose_dummy_mode(dummy: Output, cfg, hint=None) -> tuple[Mode, str]:
-    """Select the dummy mode that best feeds the connected client, refresh rate first."""
+def _auto_score(hint, cfg):
+    """Sort key for one client: feed its frame rate, match its aspect, divide its cadence."""
+    cw, ch, cfps = hint
+    client_aspect = cw / ch
+    floor = parse_mode_spec(cfg["min_mode"])
+    min_pixels = floor[0] * floor[1] if floor else 0
+    return lambda m: (
+        1 if m.refresh >= cfps - 1.0 else 0,
+        -round(abs(m.width / m.height - client_aspect), 2),
+        -round(cadence_error(m.refresh, cfps), 2),
+        1 if m.width * m.height >= min_pixels else 0,
+        1 if (m.width >= cw and m.height >= ch) else 0,
+        -abs(m.width * m.height - cw * ch),
+        m.refresh,
+    )
+
+
+def rank_dummy_modes(dummy: Output, cfg, hint=None) -> list[tuple[Mode, str]]:
+    """Every dummy mode, best first, so a mode the link refuses can fall through to the next.
+
+    A pinned mode leads; with a client hint the scorer orders the rest, otherwise the
+    fallback mode leads and the rest follow by refresh rate.
+    """
+    ranked: list[tuple[Mode, str]] = []
     spec = cfg["mode"].strip()
     if spec.lower() != "auto":
         wanted = parse_mode_spec(spec)
-        if wanted:
-            mode = dummy.match_mode(*wanted)
-            if mode:
-                return mode, f"configured {spec}"
-        log(f"configured mode {spec!r} is not offered by {dummy.name}; falling back")
+        mode = dummy.match_mode(*wanted) if wanted else None
+        if mode:
+            ranked.append((mode, f"configured {spec}"))
+        else:
+            log(f"configured mode {spec!r} is not offered by {dummy.name}; falling back")
 
     if hint:
-        cw, ch, cfps = hint
-        client_aspect = cw / ch
-        floor = parse_mode_spec(cfg["min_mode"])
-        min_pixels = floor[0] * floor[1] if floor else 0
-        best = max(
-            dummy.modes,
-            key=lambda m: (
-                1 if m.refresh >= cfps - 1.0 else 0,
-                -round(abs(m.width / m.height - client_aspect), 2),
-                -round(cadence_error(m.refresh, cfps), 2),
-                1 if m.width * m.height >= min_pixels else 0,
-                1 if (m.width >= cw and m.height >= ch) else 0,
-                -abs(m.width * m.height - cw * ch),
-                m.refresh,
-            ),
-        )
-        return best, f"client wants {cw}x{ch}@{cfps:g}"
-
-    wanted = parse_mode_spec(cfg["fallback_mode"])
-    if wanted:
-        mode = dummy.match_mode(*wanted)
+        reason = f"client wants {hint[0]}x{hint[1]}@{hint[2]:g}"
+        ranked += [(m, reason) for m in sorted(dummy.modes, key=_auto_score(hint, cfg),
+                                                reverse=True)]
+    else:
+        wanted = parse_mode_spec(cfg["fallback_mode"])
+        mode = dummy.match_mode(*wanted) if wanted else None
         if mode:
-            return mode, f"fallback {cfg['fallback_mode']}"
-    best = max(dummy.modes, key=lambda m: (m.refresh, m.width * m.height))
-    return best, "highest refresh available"
+            ranked.append((mode, f"fallback {cfg['fallback_mode']}"))
+        ranked += [(m, "highest refresh available") for m in
+                   sorted(dummy.modes, key=lambda m: (m.refresh, m.width * m.height),
+                          reverse=True)]
+
+    seen: set[str] = set()
+    return [(m, r) for m, r in ranked if not (m.id in seen or seen.add(m.id))]
+
+
+def choose_dummy_mode(dummy: Output, cfg, hint=None) -> tuple[Mode, str]:
+    """Select the dummy mode that best feeds the connected client, refresh rate first."""
+    return rank_dummy_modes(dummy, cfg, hint)[0]
 
 
 def start_inhibitor(cfg) -> int | None:
@@ -485,7 +514,6 @@ def activate(cfg, owner: str, hint=None) -> bool:
             log(f"dummy output {dummy_name!r} reports no modes; refusing to switch")
             return False
 
-        mode, reason = choose_dummy_mode(dummy, cfg, hint)
         snapshot = [
             {
                 "name": o.name,
@@ -500,70 +528,90 @@ def activate(cfg, owner: str, hint=None) -> bool:
             if o.connected and o.name != dummy_name
         ]
         _repair_snapshot(snapshot)
+        disabled = [o.name for o in outputs.values() if o.name != dummy_name and o.enabled]
+        attempts = _switch_attempts(dummy, cfg, hint)
 
-        targets = [Target(name=dummy_name, enabled=True, mode_id=mode.id, pos=(0, 0),
-                          scale=1.0, rotation=1, priority=1,
-                          hdr=_wants_hdr(cfg) if dummy.hdr_capable else None)]
-        targets += [
-            Target(name=o.name, enabled=False)
-            for o in outputs.values()
-            if o.name != dummy_name and o.enabled
-        ]
-
-        log(f"switching to {dummy_name} @ {mode} ({reason}); "
-            f"disabling {[t.name for t in targets if not t.enabled] or 'nothing'}")
         write_state({
             "active": True,
             "owner": owner,
             "dummy": dummy_name,
-            "mode": str(mode),
+            "mode": str(attempts[0][0]),
             "since": datetime.now().isoformat(timespec="seconds"),
             "snapshot": snapshot,
             "inhibitor_pid": None,
         })
-        try:
-            apply_targets(targets)
-        except KScreenError as exc:
-            log(f"switch failed: {exc}; restoring")
-            clear_state()
-            _restore(snapshot, dummy_name, float(cfg["settle_timeout"]))
-            return False
-
-        settled = wait_until(
-            lambda snap: _only_enabled(snap, dummy_name)
-            and _mode_matches(snap.get(dummy_name), mode),
-            float(cfg["settle_timeout"]),
-        )
-        if settled is None:
-            log("WARNING: display state did not settle as expected; retrying once")
+        settle = min(ATTEMPT_SETTLE_SECONDS, float(cfg["settle_timeout"]))
+        lit = None
+        for mode, reason, hdr in attempts:
+            log(f"switching to {dummy_name} @ {mode}{' HDR' if hdr else ''} ({reason}); "
+                f"disabling {disabled or 'nothing'}")
+            targets = [Target(name=dummy_name, enabled=True, mode_id=mode.id, pos=(0, 0),
+                              scale=1.0, rotation=1, priority=1, hdr=hdr)]
+            targets += [Target(name=name, enabled=False) for name in disabled]
             try:
                 apply_targets(targets)
             except KScreenError as exc:
-                log(f"retry failed: {exc}")
-            settled = wait_until(
-                lambda snap: _only_enabled(snap, dummy_name),
-                float(cfg["settle_timeout"]),
-            )
-            if settled is None:
-                log("ERROR: could not confirm dummy-only layout")
+                log(f"kscreen-doctor refused {mode}: {exc}")
+                continue
+            if wait_until(lambda snap, m=mode, h=hdr: _dummy_lit(snap, dummy_name, m, h),
+                          settle):
+                lit = (mode, hdr)
+                break
+            log(f"WARNING: {dummy_name} did not light at {mode}{' HDR' if hdr else ''}")
+
+        if lit is None:
+            log(f"ERROR: {dummy_name} would not light at any of {len(attempts)} attempts; "
+                "restoring the desktop so the session streams it as-is")
+            _restore(snapshot, dummy_name, float(cfg["settle_timeout"]))
+            clear_state()
+            return False
 
         state = read_state()
+        state["mode"] = str(lit[0])
+        state["hdr"] = bool(lit[1])
         state["inhibitor_pid"] = start_inhibitor(cfg)
         desktops = enter_scratch_desktop(cfg)
         if desktops:
             state["previous_desktop"], state["scratch_desktop"] = desktops
         write_state(state)
-        log(f"remote mode active on {dummy_name} @ {mode}")
+        log(f"remote mode active on {dummy_name} @ {lit[0]}{' HDR' if lit[1] else ''}")
         return True
+
+
+def _switch_attempts(dummy: Output, cfg, hint) -> list[tuple[Mode, str, bool | None]]:
+    """The (mode, reason, hdr) layouts to try in order, HDR before SDR when the client wants it.
+
+    A rejected modeset leaves KWin rendering nothing until a later configuration succeeds,
+    so the list is short: the best few modes, each verified before the session starts.
+    """
+    if not dummy.hdr_capable:
+        hdr_choices: list[bool | None] = [None]
+    elif _wants_hdr(cfg):
+        hdr_choices = [True, False]
+    else:
+        hdr_choices = [False]
+    attempts = [(mode, reason, hdr) for mode, reason in rank_dummy_modes(dummy, cfg, hint)
+                for hdr in hdr_choices]
+    return attempts[:MAX_SWITCH_ATTEMPTS]
+
+
+def _dummy_lit(snapshot: dict[str, Output], name: str, mode: Mode, hdr: bool | None) -> bool:
+    output = snapshot.get(name)
+    return (_only_enabled(snapshot, name) and _mode_matches(output, mode)
+            and (hdr is None or output.hdr_enabled == hdr))
 
 
 def _wants_hdr(cfg) -> bool:
     """Whether the dummy should be driven in HDR.
 
     Both ends have to agree: capturing an HDR output while the client asks for SDR
-    forces a tone-map that looks worse than either mode on its own.
+    forces a tone-map that looks worse than either mode on its own. `auto` follows the
+    client's HDR toggle, which Sunshine exports as SUNSHINE_CLIENT_HDR.
     """
-    return str(cfg.get("hdr", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    value = str(cfg.get("hdr", "auto")).strip().lower()
+    if value == "auto":
+        return os.environ.get("SUNSHINE_CLIENT_HDR", "").strip().lower() in {"1", "true"}
+    return value in {"1", "true", "yes", "on"}
 
 
 def _repair_snapshot(snapshot: list[dict]) -> None:
@@ -683,7 +731,9 @@ def _restore(snapshot: list[dict], dummy_name: str, settle_timeout: float) -> bo
 
 def cmd_on(cfg, args) -> int:
     owner = (getattr(args, "owner", None) or "manual").strip()
-    return 0 if activate(cfg, owner=owner, hint=client_hint(cfg, args)) else 1
+    if activate(cfg, owner=owner, hint=client_hint(cfg, args)):
+        return 0
+    return 0 if getattr(args, "best_effort", False) else 1
 
 
 def cmd_off(cfg, args) -> int:
@@ -1008,7 +1058,9 @@ def _consume_events(cfg, proc, auto: bool, known: bool) -> bool:
 
 
 def _reconcile(cfg, auto: bool, known: bool) -> bool:
-    present = sink_present()
+    names = sink_names()
+    _reap_orphaned_sunshine_layout(cfg, names)
+    present = sink_present(names)
     if present == known:
         return known
     log(f"session {'started' if present else 'ended'}")
@@ -1020,6 +1072,31 @@ def _reconcile(cfg, auto: bool, known: bool) -> bool:
     elif not present and state.get("active") and state.get("owner") == "auto":
         deactivate(cfg)
     return present
+
+
+def _reap_orphaned_sunshine_layout(cfg, names: list[str]) -> None:
+    """Restore a Sunshine layout whose session ended without its undo command running.
+
+    Sunshine runs undo commands in sequence and waits on each, so an app's undo that never
+    exits (a `steam steam://close/...` that starts Steam instead of messaging it) blocks
+    the global undo forever and strands the desktop on the dummy. Sunshine's own null sink
+    exists for exactly the life of a session, so once it has been seen and is gone again,
+    the session is over whatever the undo chain is doing.
+    """
+    state = read_state()
+    if not (state.get("active") and state.get("owner") == "sunshine"):
+        return
+    if sunshine_sink_present(names):
+        if not state.get("sunshine_sink_seen"):
+            with StateLock():
+                state = read_state()
+                if state.get("active"):
+                    state["sunshine_sink_seen"] = True
+                    write_state(state)
+        return
+    if state.get("sunshine_sink_seen"):
+        log("Sunshine's session sink is gone but its undo never ran; restoring the desktop")
+        deactivate(cfg, owner="sunshine")
 
 
 def _recover_stale_state(cfg) -> None:
@@ -1068,6 +1145,12 @@ def main() -> int:
         "--client",
         metavar="WxH[@FPS]",
         help="client geometry to pick the dummy mode for; overrides autodetection",
+    )
+    parser.add_argument(
+        "--best-effort",
+        action="store_true",
+        help="on: exit 0 even when the dummy would not light, so the session streams the "
+             "restored desktop instead of failing to start",
     )
     parser.add_argument(
         "--owner",
