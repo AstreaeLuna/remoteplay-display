@@ -17,8 +17,9 @@ DST = Path("/lib/firmware/edid/remoteplay-dummy.edid")
 TMDS_MHZ = 600
 MIDBW_MHZ = 340
 LOWBW_MHZ = 160
-PANEL_MAX_NITS = 800
-PANEL_MIN_NITS = 0.6154
+PANEL_MAX_NITS = 1200
+PANEL_MAX_FALL_NITS = 600
+PANEL_MIN_NITS = 0.0005
 RANGE_DESC = 90
 RANGE_MAX_V = RANGE_DESC + 6
 RANGE_MAX_H = RANGE_DESC + 8
@@ -105,8 +106,11 @@ def _min_luminance_code(nits, max_nits):
     return max(0, min(255, round(255 * sqrt(nits * 100 / max_nits))))
 
 
-def hdr_blocks(max_nits, min_nits):
-    """Colorimetry + HDR Static Metadata CTA blocks, sized to the client panel.
+def hdr_blocks(max_nits, max_fall_nits, min_nits):
+    """Colorimetry + HDR Static Metadata CTA blocks, sized to the brightest client panel.
+
+    The iPad mini (A20 Pro) OLED peaks at 1200 nits with 600 nits full-screen; the Steam
+    Deck OLED sits below that and tone-maps the excess itself.
 
     Without these KDE cannot put the dummy into HDR, Sunshine reports 'Sent HDR
     mode: false', and the client never negotiates HEVC Main10.
@@ -117,7 +121,7 @@ def hdr_blocks(max_nits, min_nits):
         0x0F,  # SDR | traditional HDR | SMPTE ST2084 | HLG
         0x01,  # static metadata type 1
         _luminance_code(max_nits),
-        _luminance_code(max_nits),
+        _luminance_code(max_fall_nits),
         _min_luminance_code(min_nits, max_nits),
     ])
     return colorimetry + hdr
@@ -142,18 +146,18 @@ def full_modes():
 def midbw_modes():
     """Targets for a plug measured at roughly 340 MHz of pixel clock.
 
-    Tuned for a Steam Deck OLED, the only client this host streams to: 90 Hz panel, so the
-    1920x1200 modes are exact cadence for a 90 fps request and the 2:1 ratio a 60 fps request
-    needs, while the 1280x800 pair gives the scorer a panel-sized option. 1920x1200@89 is gone
-    on purpose: it approximated 90 Hz closely enough to win the cadence tie against 120 Hz, and
-    an exact 90 now beats it outright.
+    Two clients: a Steam Deck OLED (90 Hz, 16:10) and an iPad mini (A20 Pro), whose 60 Hz
+    OLED is 2316x1512. The 1920x1200 pair gives the Deck exact cadence at 90 fps and the 2:1
+    ratio a 60 fps request needs, the 1280x800 pair a panel-sized option, and 2316x1512@60 is
+    the iPad's panel pixel for pixel at 1:1 cadence, at a clock under the 1920x1200@90 mode
+    every DisplayPort port has carried. 2560x1600@75 is gone: no client asks for 75 fps.
     """
     return [
         (cvt_rb(1920, 1200, 90), W10, H10),
+        (cvt_rb(2316, 1512, 60), W10, H10),
         (cvt_rb(1920, 1200, 120), W10, H10),
         (cvt_rb(1280, 800, 90), W10, H10),
         (cvt_rb(1280, 800, 120), W10, H10),
-        (cvt_rb(2560, 1600, 75), W10, H10),
     ]
 
 
@@ -226,9 +230,9 @@ def main():
     base[RANGE_MAX_CLOCK] = ceiling // 10
 
     assert ext[1] == 0x03 and ext[2] == 0x17, "unexpected CTA extension layout"
-    ext[HF_VSDB_MAX_TMDS] = ceiling // 5
+    ext[HF_VSDB_MAX_TMDS] = ceiling // 5 if ceiling > 340 else 0
 
-    extra = hdr_blocks(PANEL_MAX_NITS, PANEL_MIN_NITS)
+    extra = hdr_blocks(PANEL_MAX_NITS, PANEL_MAX_FALL_NITS, PANEL_MIN_NITS)
     dtd_start = ext[2]
     ext[dtd_start:dtd_start] = extra
     del ext[128:]
