@@ -92,6 +92,7 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | `staged` | *(empty)* | connector names of outputs to switch in their own stage: disabled first and, on restore, re-enabled last, matched by EDID so renumbering does not matter. For setups that cannot change every output in one modeset (outputs sharing a pipe budget with the primary, sinks behind a dock or MST hub that re-enumerate) |
 | `stage_gap` | `0.5` | seconds between disabling the staged outputs and switching the rest |
 | `stage_settle` | `3.0` | on restore, how long the set of connected outputs must stay unchanged before the staged outputs are re-enabled |
+| `rescue_max_refresh` | `0` | cap on the refresh rate `rescue` picks per output; 0 means highest available |
 
 ## Dummy EDID
 
