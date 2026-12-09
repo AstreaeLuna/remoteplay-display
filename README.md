@@ -89,6 +89,9 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | `steam_log` | `~/.steam/steam/logs/streaming_log.txt` | where to read the client capture hint |
 | `capture_hint_max_age` | `120` | seconds before a capture hint is considered stale |
 | `settle_timeout` | `10.0` | seconds to wait for KWin to apply a layout |
+| `staged` | *(empty)* | connector names of outputs to switch in their own stage: disabled first and, on restore, re-enabled last, matched by EDID so renumbering does not matter. For setups that cannot change every output in one modeset (outputs sharing a pipe budget with the primary, sinks behind a dock or MST hub that re-enumerate) |
+| `stage_gap` | `0.5` | seconds between disabling the staged outputs and switching the rest |
+| `stage_settle` | `3.0` | on restore, how long the set of connected outputs must stay unchanged before the staged outputs are re-enabled |
 
 ## Dummy EDID
 
