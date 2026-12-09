@@ -57,6 +57,15 @@ connectors:
   DP-3       connected     edid='Odyssey Ark'
 ```
 
+Connector names are not always stable: with more than one GPU the kernel numbers each connector type across all of them in driver-initialisation order, so a plug can come up as `HDMI-A-1` on one boot and `HDMI-A-3` on the next. `dummy` and each `ignore` entry therefore also accept `edid:<text>`, matched case-insensitively as a substring of the connector's EDID product name or of its identity string (vendor/product block, product name and serial), among the connectors that are connected right now:
+
+```ini
+dummy = edid:Mi TV
+ignore = edid:NanoKVM
+```
+
+A `dummy` selector has to match exactly one connected output; if it matches none or several, the daemon logs why and refuses to switch, and `doctor` reports it as unresolved. An `ignore` selector for something unplugged simply resolves to nothing; one that matches several ignores all of them and warns. Selectors are resolved each time they are used, so a renumbered connector is followed. Two identical plugs whose EDID has no serial cannot be told apart this way, and `doctor` will show them both as the dummy; give each a distinct EDID, or use a connector name.
+
 ## Usage
 
 ```sh
@@ -77,7 +86,7 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 
 | key | default | meaning |
 | --- | --- | --- |
-| `dummy` | `HDMI-A-2` | connector name of the dummy plug |
+| `dummy` | `HDMI-A-2` | the dummy plug: a connector name, or `edid:<text>` to find it by its EDID (see below) |
 | `mode` | `auto` | `auto`, or a pinned mode like `1920x1080@120` |
 | `min_mode` | `1920x1080` | never pick a host mode smaller than this |
 | `fallback_mode` | `1920x1080@120` | used when no recent client hint is available |
@@ -94,7 +103,7 @@ The service handles Steam sessions automatically. Every layout carries an owner 
 | `stage_settle` | `3.0` | on restore, how long the set of connected outputs must stay unchanged before the staged outputs are re-enabled |
 | `rescue_max_refresh` | `0` | cap on the refresh rate `rescue` picks per output; 0 means highest available |
 | `focus_game` | `true` | after switching, keep the streamed game's window focused on the dummy (see below) |
-| `ignore` | *(empty)* | connector names this daemon never snapshots, disables, enables or rescues |
+| `ignore` | *(empty)* | connector names or `edid:<text>` selectors this daemon never snapshots, disables, enables or rescues |
 
 ## Dummy EDID
 

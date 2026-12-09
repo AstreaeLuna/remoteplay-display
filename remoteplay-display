@@ -86,9 +86,78 @@ def _csv(cfg, key: str) -> set[str]:
     return {n.strip() for n in str(cfg.get(key, "")).split(",") if n.strip()}
 
 
-def ignored_outputs(cfg) -> set[str]:
-    """Connector names this instance never touches (another instance's dummy, etc.)."""
-    return _csv(cfg, "ignore")
+EDID_PREFIX = "edid:"
+
+
+def _is_edid_selector(spec: str) -> bool:
+    return spec.strip().lower().startswith(EDID_PREFIX)
+
+
+def match_edid(spec: str, outputs: dict[str, "Output"]) -> list[str]:
+    """Connected outputs whose EDID matches an `edid:<text>` selector, sorted by name.
+
+    `<text>` is matched case-insensitively as a substring of the product name or of the
+    identity string (vendor/product block, product name, serial), so it can pin either
+    a model (`edid:UGREEN`) or one specific unit (`edid:H4ZR905896`).
+    """
+    needle = spec.strip()[len(EDID_PREFIX):].strip().lower()
+    if not needle:
+        return []
+    found = []
+    for output in outputs.values():
+        if not output.connected:
+            continue
+        haystack = (edid_identity(output.name) or "", edid_product_name(output.name) or "")
+        if any(needle in text.lower() for text in haystack):
+            found.append(output.name)
+    return sorted(found)
+
+
+def resolve_dummy(cfg, outputs: dict[str, "Output"]) -> tuple[str, str | None]:
+    """The dummy's current connector name, and a problem description if it can't be pinned.
+
+    A plain connector name is returned untouched. `edid:<text>` must match exactly one
+    connected output; otherwise the problem says why and the caller must not switch.
+    """
+    spec = cfg["dummy"].strip()
+    if not _is_edid_selector(spec):
+        return spec, None
+    found = match_edid(spec, outputs)
+    if len(found) == 1:
+        return found[0], None
+    if not found:
+        return spec, f"{spec!r} matches no connected output"
+    return spec, (f"{spec!r} matches {len(found)} connected outputs ({', '.join(found)}); "
+                  f"make it more specific")
+
+
+def dummy_candidates(cfg, outputs: dict[str, "Output"]) -> set[str]:
+    """Every connector the `dummy` setting could refer to, for code that must stay off all of them."""
+    spec = cfg["dummy"].strip()
+    return set(match_edid(spec, outputs)) if _is_edid_selector(spec) else {spec}
+
+
+def ignored_outputs(cfg, outputs: dict[str, "Output"]) -> set[str]:
+    """Connector names this instance never touches (another instance's dummy, etc.).
+
+    Entries are connector names or `edid:<text>` selectors resolved against the outputs
+    connected right now. A selector for something unplugged resolves to nothing, which
+    is correct; one that matches several outputs ignores all of them (the safe side
+    for "never touch") and says so.
+    """
+    names: set[str] = set()
+    for entry in (n.strip() for n in str(cfg.get("ignore", "")).split(",")):
+        if not entry:
+            continue
+        if not _is_edid_selector(entry):
+            names.add(entry)
+            continue
+        found = match_edid(entry, outputs)
+        if len(found) > 1:
+            log(f"WARNING: ignore {entry!r} matches {len(found)} outputs "
+                f"({', '.join(found)}); ignoring all of them")
+        names.update(found)
+    return names
 
 
 STAGED_CACHE = STATE_DIR / "staged-identities.json"
@@ -793,8 +862,11 @@ def activate(cfg, owner: str, hint=None) -> bool:
             return True
 
         outputs = read_outputs()
-        dummy_name = cfg["dummy"].strip()
-        skip = ignored_outputs(cfg) | {dummy_name}
+        dummy_name, problem = resolve_dummy(cfg, outputs)
+        if problem:
+            log(f"dummy output: {problem}; refusing to switch")
+            return False
+        skip = ignored_outputs(cfg, outputs) | {dummy_name}
         staged = resolve_staged(cfg, outputs) - skip
         dummy = outputs.get(dummy_name)
         if dummy is None or not dummy.connected:
@@ -1067,7 +1139,7 @@ def _restore(snapshot: list[dict], dummy_name: str, cfg) -> bool:
         log(f"cannot read outputs while restoring: {exc}")
         return False
 
-    skip = ignored_outputs(cfg) | {dummy_name}
+    skip = ignored_outputs(cfg, outputs) | {dummy_name}
     entries = [e for e in snapshot if e["name"] not in skip]
     first = [e for e in entries if not e.get("staged")]
     later = [e for e in entries if e.get("staged")]
@@ -1177,14 +1249,13 @@ def cmd_rescue(cfg, _args) -> int:
     connected outputs changes, so a hand-written kscreen-doctor call with stale ids
     silently fails. This resolves them fresh.
     """
-    dummy_name = cfg["dummy"].strip()
-    skip = ignored_outputs(cfg) | {dummy_name}
     cap = float(cfg.get("rescue_max_refresh", "0") or 0)
     try:
         outputs = read_outputs()
     except KScreenError as exc:
         log(f"rescue failed: {exc}")
         return 1
+    skip = ignored_outputs(cfg, outputs) | dummy_candidates(cfg, outputs)
 
     targets, x = [], 0
     for output in outputs.values():
@@ -1229,12 +1300,13 @@ def cmd_status(cfg, _args) -> int:
     except KScreenError as exc:
         print(f"outputs:   unavailable ({exc})")
         return 1
+    dummy_name = resolve_dummy(cfg, outputs)[0]
     print("outputs:")
     for output in sorted(outputs.values(), key=lambda o: (not o.enabled, o.priority, o.name)):
         flag = "on " if output.enabled else "off"
         current = output.current_mode
         detail = f"{current}" if current else "-"
-        tag = "  <- dummy" if output.name == cfg["dummy"].strip() else ""
+        tag = "  <- dummy" if output.name == dummy_name else ""
         print(f"  {flag} {output.name:<10} {detail:<18} pos={output.pos[0]},{output.pos[1]} "
               f"prio={output.priority}{tag}")
     return 0
@@ -1251,33 +1323,40 @@ def cmd_doctor(cfg, args) -> int:
         print(f"tool:      {tool} {'ok' if found else 'MISSING'}")
         problems += 0 if found else 1
 
-    dummy_name = cfg["dummy"].strip()
     try:
         outputs = read_outputs()
     except KScreenError as exc:
         print(f"outputs:   FAILED ({exc})")
         return 1
+    dummy_name, dummy_problem = resolve_dummy(cfg, outputs)
+    dummy_set = dummy_candidates(cfg, outputs)
 
     print("connectors:")
     for output in outputs.values():
         name = edid_product_name(output.name) or "-"
-        mark = "  <- configured dummy" if output.name == dummy_name else ""
+        mark = "  <- configured dummy" if output.name in dummy_set else ""
         state = "connected" if output.connected else "disconnected"
         print(f"  {output.name:<10} {state:<13} edid={name!r}{mark}")
 
     if staged_outputs(cfg):
         print(f"staged:    {sorted(resolve_staged(cfg, outputs)) or 'NONE MATCHED'} "
               f"(config: {', '.join(sorted(staged_outputs(cfg)))})")
-    if ignored_outputs(cfg):
-        print(f"ignore:    {', '.join(sorted(ignored_outputs(cfg)))}")
+    ignore_cfg = [n.strip() for n in str(cfg.get("ignore", "")).split(",") if n.strip()]
+    if ignore_cfg:
+        print(f"ignore:    {sorted(ignored_outputs(cfg, outputs)) or 'NONE CONNECTED'} "
+              f"(config: {', '.join(ignore_cfg)})")
     dummy = outputs.get(dummy_name)
-    if dummy is None or not dummy.connected:
+    if dummy_problem:
+        print(f"dummy:     UNRESOLVED - {dummy_problem}; fix 'dummy' in {CONFIG_PATH}")
+        problems += 1
+    elif dummy is None or not dummy.connected:
         print(f"dummy:     NOT CONNECTED ({dummy_name}) - fix 'dummy' in {CONFIG_PATH}")
         problems += 1
     else:
         hint = client_hint(cfg, args)
         mode, reason = choose_dummy_mode(dummy, cfg, hint)
-        print(f"dummy:     {dummy_name} ok, {len(dummy.modes)} modes")
+        via = f" (from {cfg['dummy'].strip()!r})" if _is_edid_selector(cfg["dummy"]) else ""
+        print(f"dummy:     {dummy_name}{via} ok, {len(dummy.modes)} modes")
         print(f"selection: {mode} ({reason})")
 
     steam_log = Path(os.path.expanduser(cfg["steam_log"]))
